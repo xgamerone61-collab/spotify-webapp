@@ -4,7 +4,7 @@ plugins {
 
 android {
     namespace = "com.vanta7x.webplayer"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.vanta7x.webplayer"
