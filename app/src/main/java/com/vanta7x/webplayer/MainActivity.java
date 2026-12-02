@@ -1,54 +1,69 @@
 package com.vanta7x.webplayer;
 
 import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
 import android.os.Bundle;
+import android.os.IBinder;
 
-import org.mozilla.geckoview.GeckoResult;
-import org.mozilla.geckoview.GeckoRuntime;
-import org.mozilla.geckoview.GeckoSession;
-import org.mozilla.geckoview.GeckoSessionSettings;
 import org.mozilla.geckoview.GeckoView;
 
 public class MainActivity extends Activity {
-    private GeckoSession session;
+
+    private GeckoView view;
+    private PlaybackService playbackService;
+    private boolean bound = false;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            PlaybackService.LocalBinder localBinder =
+                    (PlaybackService.LocalBinder) binder;
+
+            playbackService = localBinder.getService();
+
+            view.setSession(playbackService.getSession());
+            bound = true;
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            playbackService = null;
+            bound = false;
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        GeckoView view = new GeckoView(this);
+        view = new GeckoView(this);
         setContentView(view);
 
-        GeckoRuntime runtime = GeckoRuntime.getDefault(this);
+        Intent serviceIntent = new Intent(this, PlaybackService.class);
 
-        GeckoSessionSettings settings = new GeckoSessionSettings.Builder()
-                .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
-                .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_DESKTOP)
-                .build();
+        startForegroundService(serviceIntent);
 
-        session = new GeckoSession(settings);
-
-        session.setPermissionDelegate(
-                new GeckoSession.PermissionDelegate() {
-                    @Override
-                    public GeckoResult<Integer> onContentPermissionRequest(
-                            GeckoSession session,
-                            GeckoSession.PermissionDelegate.ContentPermission perm) {
-
-                        if (perm.permission ==
-                                GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS) {
-                            return GeckoResult.fromValue(
-                                    GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW);
-                        }
-
-                        return GeckoResult.fromValue(
-                                GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY);
-                    }
-                }
+        bindService(
+                serviceIntent,
+                connection,
+                Context.BIND_AUTO_CREATE
         );
+    }
 
-        session.open(runtime);
-        view.setSession(session);
-        session.loadUri("https://open.spotify.com");
+    @Override
+    protected void onDestroy() {
+        if (view != null && view.getSession() != null) {
+            view.releaseSession();
+        }
+
+        if (bound) {
+            unbindService(connection);
+            bound = false;
+        }
+
+        super.onDestroy();
     }
 }
