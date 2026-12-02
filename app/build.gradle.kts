@@ -19,3 +19,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    implementation("org.mozilla.geckoview:geckoview-omni:161.0.20261118180411")
+}
