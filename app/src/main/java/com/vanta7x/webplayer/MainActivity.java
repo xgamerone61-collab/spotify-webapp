@@ -2,15 +2,32 @@ package com.vanta7x.webplayer;
 
 import android.app.Activity;
 import android.os.Bundle;
-import android.widget.TextView;
+
+import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
+import org.mozilla.geckoview.GeckoView;
 
 public class MainActivity extends Activity {
+    private GeckoSession session;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        TextView text = new TextView(this);
-        text.setText("Web Player skeleton works");
-        text.setTextSize(24);
-        setContentView(text);
+
+        GeckoView view = new GeckoView(this);
+        setContentView(view);
+
+        GeckoRuntime runtime = GeckoRuntime.getDefault(this);
+
+        GeckoSessionSettings settings = new GeckoSessionSettings.Builder()
+                .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+                .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_DESKTOP)
+                .build();
+
+        session = new GeckoSession(settings);
+        session.open(runtime);
+        view.setSession(session);
+        session.loadUri("https://open.spotify.com");
     }
 }
