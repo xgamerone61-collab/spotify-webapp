@@ -13,10 +13,12 @@ import android.graphics.drawable.Icon;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.Log;
 
 /**
@@ -55,6 +57,14 @@ public class PlaybackService extends Service {
 
     private MediaSession mediaSession;
     private boolean foreground;
+
+    // A foreground service keeps the process alive but does not keep the CPU or the radio awake.
+    // Without these, the device suspends while the screen is off, streaming stalls and Spotify
+    // reports every track as unavailable.
+    @SuppressWarnings("deprecation")
+    private PowerManager.WakeLock cpu;
+    @SuppressWarnings("deprecation")
+    private WifiManager.WifiLock wifi;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable stopIfIdle = () -> {
@@ -135,6 +145,13 @@ public class PlaybackService extends Service {
             }
         });
         mediaSession.setActive(true);
+
+        cpu = getSystemService(PowerManager.class)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "webplayer:play");
+        // HIGH_PERF keeps Wi-Fi up while the screen is off; it is deprecated but still the one
+        // that stops the radio from power-saving mid-stream.
+        wifi = getSystemService(WifiManager.class)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "webplayer:play");
 
         Log.i(TAG, "PlaybackService created");
     }
@@ -231,6 +248,22 @@ public class PlaybackService extends Service {
             getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification);
         }
 
+        if (playing) {
+            if (!cpu.isHeld()) {
+                cpu.acquire();
+            }
+            if (!wifi.isHeld()) {
+                wifi.acquire();
+            }
+        } else {
+            if (cpu.isHeld()) {
+                cpu.release();
+            }
+            if (wifi.isHeld()) {
+                wifi.release();
+            }
+        }
+
         handler.removeCallbacks(stopIfIdle);
         if (!playing) {
             handler.postDelayed(stopIfIdle, IDLE_STOP_DELAY_MS);
@@ -306,6 +339,12 @@ public class PlaybackService extends Service {
     public void onDestroy() {
         Log.i(TAG, "PlaybackService destroyed");
         handler.removeCallbacks(stopIfIdle);
+        if (cpu != null && cpu.isHeld()) {
+            cpu.release();
+        }
+        if (wifi != null && wifi.isHeld()) {
+            wifi.release();
+        }
         mediaSession.release();
         instance = null;
         super.onDestroy();

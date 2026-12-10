@@ -2,14 +2,22 @@ package com.vanta7x.webplayer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
+
+import java.io.File;
+import java.io.IOException;
 
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoRuntimeSettings;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoSessionSettings;
 import org.mozilla.geckoview.GeckoView;
@@ -29,10 +37,15 @@ public class MainActivity extends Activity {
      * foreground notification; it never owns or moves the GeckoSession.
      */
     private static GeckoSession sSession;
+    private static GeckoRuntime sRuntime;
     private static boolean sLoaded;
+    private static boolean sViewShowing;
 
     private GeckoView view;
     private GeckoSession session;
+
+    private AlertDialog powerSaveDialog;
+    private boolean powerSaveDeclined;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,15 +56,12 @@ public class MainActivity extends Activity {
         view = new GeckoView(this);
         setContentView(view);
         view.setSession(session);
+        sViewShowing = true;
 
         if (!sLoaded) {
             session.loadUri(START_URL);
             sLoaded = true;
         }
-
-        // GeckoView marks the session inactive when its surface is released.
-        // Keep the page active so audio/streaming continues in the background.
-        view.post(() -> session.setActive(true));
 
         requestNotificationPermission();
     }
@@ -63,7 +73,7 @@ public class MainActivity extends Activity {
         }
 
         Log.i(TAG, "Creating GeckoSession");
-        GeckoRuntime runtime = GeckoRuntime.getDefault(this);
+        GeckoRuntime runtime = getRuntime();
 
         GeckoSessionSettings settings = new GeckoSessionSettings.Builder()
                 .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
@@ -93,18 +103,91 @@ public class MainActivity extends Activity {
         return s;
     }
 
+    /**
+     * The runtime is created once per process. The config file pins Gecko's autoplay policy to
+     * "allow": Spotify calls play() after a network round-trip, so without an explicit user
+     * gesture Gecko blocks the next track once the app is backgrounded, which the web player
+     * reports by skipping through the queue with "Spotify can't play this right now".
+     */
+    private GeckoRuntime getRuntime() {
+        if (sRuntime != null) {
+            return sRuntime;
+        }
+
+        GeckoRuntimeSettings.Builder builder = new GeckoRuntimeSettings.Builder()
+                .consoleOutput(true);
+
+        File config = new File(getFilesDir(), "geckoview-config.yaml");
+        try {
+            java.nio.file.Files.write(
+                    config.toPath(),
+                    ("prefs:\n"
+                            + "  media.autoplay.default: 0\n"
+                            + "  media.autoplay.blocking_policy: 0\n").getBytes());
+            builder.configFilePath(config.getAbsolutePath());
+        } catch (IOException e) {
+            Log.w(TAG, "Could not write GeckoView config", e);
+        }
+
+        sRuntime = GeckoRuntime.create(this, builder.build());
+        return sRuntime;
+    }
+
+    /**
+     * Ask GeckoView not to deactivate the session when its surface disappears (Home button,
+     * screen off). An inactive session is flushed and put under memory pressure, which can tear
+     * down the streaming pipeline: playback breaks and Spotify then skips every track.
+     *
+     * <p>Uses {@code setKeepActive}, the API GeckoView exposes for keeping a session active
+     * without a visible window. GeckoView never deactivates it while the flag is set, so the
+     * helper also re-asserts {@link GeckoSession#setActive} in case the session was already
+     * deactivated (a track change can briefly drop the media session).
+     */
+    private static void setKeepActive(GeckoSession s, boolean keep) {
+        if (s == null || !s.isOpen()) {
+            return;
+        }
+
+        try {
+            s.getSessionPictureInPicture().setKeepActive(keep);
+            if (keep) {
+                s.setActive(true);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not keep session active", t);
+        }
+    }
+
+    /**
+     * Playback is over and no GeckoView is showing the session, so let Gecko reclaim it. With a
+     * view attached the view manages this itself when it goes away.
+     */
+    private static void deactivateIfHidden(GeckoSession s) {
+        if (s == null || !s.isOpen() || sViewShowing) {
+            return;
+        }
+
+        try {
+            s.getSessionPictureInPicture().setKeepActive(false);
+            s.setActive(false);
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not deactivate session", t);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        checkPowerSave();
+    }
+
     @Override
     protected void onStop() {
         super.onStop();
 
-        // The surface may be destroyed slightly after onStop. If audio is still
-        // playing, re-activate the session so Gecko does not freeze the page.
-        if (view != null && session != null && PlaybackService.playing) {
-            view.postDelayed(() -> {
-                if (session.isOpen() && PlaybackService.playing) {
-                    session.setActive(true);
-                }
-            }, 1000);
+        if (powerSaveDialog != null) {
+            powerSaveDialog.dismiss();
+            powerSaveDialog = null;
         }
     }
 
@@ -114,13 +197,42 @@ public class MainActivity extends Activity {
         // static reference keep it (and any playback) alive.
         if (view != null && view.getSession() == session) {
             view.releaseSession();
-        }
-
-        if (session != null && session.isOpen() && PlaybackService.playing) {
-            session.setActive(true);
+            sViewShowing = false;
         }
 
         super.onDestroy();
+    }
+
+    /**
+     * Battery saver throttles background work and can cut audio even with a foreground service.
+     * The app cannot turn it off itself (that needs WRITE_SECURE_SETTINGS), so warn while it is
+     * on and jump straight to the system screen. "Not now" is remembered until it is switched off
+     * and on again.
+     */
+    private void checkPowerSave() {
+        PowerManager powerManager = getSystemService(PowerManager.class);
+        if (powerManager == null || !powerManager.isPowerSaveMode()) {
+            powerSaveDeclined = false;
+            if (powerSaveDialog != null) {
+                powerSaveDialog.dismiss();
+                powerSaveDialog = null;
+            }
+            return;
+        }
+
+        if (powerSaveDeclined || powerSaveDialog != null || isFinishing() || isDestroyed()) {
+            return;
+        }
+
+        powerSaveDialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Battery saver is on")
+                .setMessage("Battery saver can stop background playback. Turn it off while "
+                        + "listening so music keeps playing.")
+                .setPositiveButton("Open settings", (dialog, which) ->
+                        startActivity(new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)))
+                .setNegativeButton("Not now", (dialog, which) -> powerSaveDeclined = true)
+                .setOnDismissListener(dialog -> powerSaveDialog = null)
+                .show();
     }
 
     private void requestNotificationPermission() {
@@ -181,12 +293,14 @@ public class MainActivity extends Activity {
         public void onActivated(GeckoSession session, MediaSession mediaSession) {
             Log.i(TAG, "Media session activated");
             PlaybackService.geckoSession = mediaSession;
+            setKeepActive(session, true);
             PlaybackService.poke(context);
         }
 
         @Override
         public void onDeactivated(GeckoSession session, MediaSession mediaSession) {
             Log.i(TAG, "Media session deactivated");
+            deactivateIfHidden(session);
             if (PlaybackService.geckoSession == mediaSession) {
                 PlaybackService.geckoSession = null;
                 PlaybackService.playing = false;
@@ -233,6 +347,7 @@ public class MainActivity extends Activity {
             Log.i(TAG, "Playback started");
             PlaybackService.playing = true;
             session.setPriorityHint(GeckoSession.PRIORITY_HIGH);
+            setKeepActive(session, true);
             PlaybackService.poke(context);
         }
 
@@ -241,6 +356,7 @@ public class MainActivity extends Activity {
             Log.i(TAG, "Playback paused");
             PlaybackService.playing = false;
             session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT);
+            setKeepActive(session, false);
             PlaybackService.poke(context);
         }
 
@@ -248,6 +364,7 @@ public class MainActivity extends Activity {
         public void onStop(GeckoSession session, MediaSession mediaSession) {
             PlaybackService.playing = false;
             session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT);
+            deactivateIfHidden(session);
             PlaybackService.poke(context);
         }
 
