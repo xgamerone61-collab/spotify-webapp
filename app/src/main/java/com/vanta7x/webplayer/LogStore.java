@@ -108,10 +108,10 @@ final class LogStore {
                     .setType("text/plain")
                     .putExtra(Intent.EXTRA_STREAM, uri)
                     .putExtra(Intent.EXTRA_SUBJECT, "Web Player log")
-                    // ClipData as well as the flag: without it some targets never get read
-                    // permission once the chooser has handed the intent over.
-                    .setClipData(android.content.ClipData.newRawUri("log", uri))
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // ClipData as well as the flag: without it some targets never get read permission
+            // once the chooser has handed the intent over. setClipData returns void.
+            send.setClipData(android.content.ClipData.newRawUri("log", uri));
             context.startActivity(Intent.createChooser(send, "Share Web Player log"));
             log("LOG", "shared log (" + log.length() + " bytes)");
             return true;
