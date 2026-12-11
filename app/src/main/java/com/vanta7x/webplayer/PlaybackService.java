@@ -69,7 +69,7 @@ public class PlaybackService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable stopIfIdle = () -> {
         if (!playing) {
-            Log.i(TAG, "Playback idle, stopping foreground service");
+            LogStore.log("SERVICE", "playback idle, stopping foreground service");
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
@@ -90,6 +90,7 @@ public class PlaybackService extends Service {
                 // restricted on Android 12+. Playback itself keeps working; the
                 // notification will appear next time the app is in the foreground.
                 Log.w(TAG, "Could not start playback service", e);
+                LogStore.log("SERVICE", "could not start: " + e);
             }
         }
     }
@@ -97,6 +98,7 @@ public class PlaybackService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        LogStore.init(this);
         instance = this;
 
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -153,7 +155,7 @@ public class PlaybackService extends Service {
         wifi = getSystemService(WifiManager.class)
                 .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "webplayer:play");
 
-        Log.i(TAG, "PlaybackService created");
+        LogStore.log("SERVICE", "created");
     }
 
     @Override
@@ -161,6 +163,7 @@ public class PlaybackService extends Service {
         String action = intent == null ? null : intent.getAction();
 
         if (geckoSession != null && action != null) {
+            LogStore.log("SERVICE", "notification action " + action);
             switch (action) {
                 case ACTION_PREVIOUS:
                     geckoSession.previousTrack();
@@ -191,7 +194,7 @@ public class PlaybackService extends Service {
 
     private void render() {
         if (geckoSession == null) {
-            Log.i(TAG, "No active Gecko media session, stopping service");
+            LogStore.log("SERVICE", "no active Gecko media session, stopping service");
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return;
@@ -243,7 +246,7 @@ public class PlaybackService extends Service {
                 startForeground(NOTIFICATION_ID, notification);
             }
             foreground = true;
-            Log.i(TAG, "Entered foreground");
+            LogStore.log("SERVICE", "entered foreground, playing=" + playing);
         } else {
             getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification);
         }
@@ -251,6 +254,7 @@ public class PlaybackService extends Service {
         if (playing) {
             if (!cpu.isHeld()) {
                 cpu.acquire();
+                LogStore.log("SERVICE", "wake lock acquired");
             }
             if (!wifi.isHeld()) {
                 wifi.acquire();
@@ -258,6 +262,7 @@ public class PlaybackService extends Service {
         } else {
             if (cpu.isHeld()) {
                 cpu.release();
+                LogStore.log("SERVICE", "wake lock released");
             }
             if (wifi.isHeld()) {
                 wifi.release();
@@ -328,6 +333,7 @@ public class PlaybackService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         // Swiping the app away from recents is an intentional stop, like any
         // other media player.
+        LogStore.log("SERVICE", "task removed, pausing");
         if (geckoSession != null) {
             geckoSession.pause();
         }
@@ -337,7 +343,7 @@ public class PlaybackService extends Service {
 
     @Override
     public void onDestroy() {
-        Log.i(TAG, "PlaybackService destroyed");
+        LogStore.log("SERVICE", "destroyed");
         handler.removeCallbacks(stopIfIdle);
         if (cpu != null && cpu.isHeld()) {
             cpu.release();

@@ -22,4 +22,6 @@ android {
 
 dependencies {
     implementation("org.mozilla.geckoview:geckoview-omni:161.0.20261118180411")
+    // FileProvider, for sharing the log without adb.
+    implementation("androidx.core:core:1.15.0")
 }

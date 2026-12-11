@@ -1,0 +1,25 @@
+{
+  "manifest_version": 2,
+  "name": "Web Player diagnostics",
+  "version": "1.0",
+  "description": "Reports why a track failed to start, to the app log.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "wpdiag@webplayer.local"
+    }
+  },
+  "permissions": [
+    "geckoViewAddons"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.spotify.com/*"
+      ],
+      "js": [
+        "diag.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

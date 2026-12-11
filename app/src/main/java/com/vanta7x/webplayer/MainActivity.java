@@ -6,6 +6,9 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -14,6 +17,8 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.Locale;
 
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
@@ -29,6 +34,12 @@ public class MainActivity extends Activity {
     private static final String START_URL = "https://open.spotify.com";
     private static final int REQUEST_NOTIFICATIONS = 1;
 
+    /**
+     * Long-pressing the launcher icon offers this. It is the only affordance in an app whose
+     * entire UI is a web page, and it is how the log gets out without a computer.
+     */
+    private static final String ACTION_SHARE_LOG = "com.vanta7x.webplayer.SHARE_LOG";
+
     /*
      * GeckoView is designed around a GeckoSession that is attached to a GeckoView.
      * The session lives for as long as the process, so it can keep playing while
@@ -40,6 +51,7 @@ public class MainActivity extends Activity {
     private static GeckoRuntime sRuntime;
     private static boolean sLoaded;
     private static boolean sViewShowing;
+    private static long sLastPositionLog;
 
     private GeckoView view;
     private GeckoSession session;
@@ -51,9 +63,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        LogStore.init(this);
+        LogStore.log("LIFECYCLE", "onCreate");
+        handleShareIntent(getIntent());
+        publishLogShortcut();
+
         session = getOrCreateSession();
 
-        view = new GeckoView(this);
+        view = new LoggingGeckoView(this);
         setContentView(view);
         view.setSession(session);
         sViewShowing = true;
@@ -64,6 +81,47 @@ public class MainActivity extends Activity {
         }
 
         requestNotificationPermission();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (intent == null || !ACTION_SHARE_LOG.equals(intent.getAction())) {
+            return;
+        }
+        // Clear it so a later recreation of this Activity does not pop the share sheet again.
+        intent.setAction(null);
+        LogStore.share(this);
+    }
+
+    /**
+     * Puts "Share log" on the launcher's long-press menu. The web page has no chrome of its
+     * own to hang a button off, and the notification is only there while playback runs.
+     */
+    private void publishLogShortcut() {
+        if (Build.VERSION.SDK_INT < 25) {
+            return;
+        }
+        ShortcutManager manager = getSystemService(ShortcutManager.class);
+        if (manager == null) {
+            return;
+        }
+        try {
+            ShortcutInfo shortcut = new ShortcutInfo.Builder(this, "share_log")
+                    .setShortLabel("Share log")
+                    .setLongLabel("Share Web Player log")
+                    .setIcon(Icon.createWithResource(this, android.R.drawable.ic_menu_share))
+                    .setIntent(new Intent(this, MainActivity.class).setAction(ACTION_SHARE_LOG))
+                    .build();
+            manager.setDynamicShortcuts(Collections.singletonList(shortcut));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not publish share shortcut", e);
+        }
     }
 
     private GeckoSession getOrCreateSession() {
@@ -130,7 +188,25 @@ public class MainActivity extends Activity {
         }
 
         sRuntime = GeckoRuntime.create(this, builder.build());
+        installDiagnostics(sRuntime);
         return sRuntime;
+    }
+
+    /**
+     * Loads the content script that reports why a track failed to start. It only observes:
+     * it wraps play() to log rejections, listens for media element errors, and heartbeats the
+     * media clock. Everything it says reaches the log file through console output.
+     */
+    private static void installDiagnostics(GeckoRuntime runtime) {
+        try {
+            runtime.getWebExtensionController()
+                    .ensureBuiltIn("resource://android/assets/ext/", "wpdiag@webplayer.local")
+                    .accept(
+                            extension -> LogStore.log("EXT", "diagnostics extension installed"),
+                            error -> LogStore.log("EXT", "extension failed: " + error));
+        } catch (Throwable t) {
+            LogStore.log("EXT", "extension install threw: " + t);
+        }
     }
 
     /**
@@ -153,8 +229,10 @@ public class MainActivity extends Activity {
             if (keep) {
                 s.setActive(true);
             }
+            LogStore.log("SESSION", "setKeepActive(" + keep + ")");
         } catch (Throwable t) {
             Log.w(TAG, "Could not keep session active", t);
+            LogStore.log("SESSION", "setKeepActive failed: " + t);
         }
     }
 
@@ -164,25 +242,75 @@ public class MainActivity extends Activity {
      */
     private static void deactivateIfHidden(GeckoSession s) {
         if (s == null || !s.isOpen() || sViewShowing) {
+            LogStore.log("SESSION", "deactivate skipped (open="
+                    + (s != null && s.isOpen()) + ", viewShowing=" + sViewShowing + ")");
             return;
         }
 
         try {
             s.getSessionPictureInPicture().setKeepActive(false);
             s.setActive(false);
+            LogStore.log("SESSION", "deactivated");
         } catch (Throwable t) {
             Log.w(TAG, "Could not deactivate session", t);
+            LogStore.log("SESSION", "deactivate failed: " + t);
+        }
+    }
+
+    /**
+     * GeckoView's surface callbacks are private, so this is the closest we can get to seeing
+     * the Home press from the outside: window visibility and attachment bracket the moment the
+     * surface is torn down and the page stops being rendered.
+     */
+    private static final class LoggingGeckoView extends GeckoView {
+
+        LoggingGeckoView(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            LogStore.log("VIEW", "window visibility="
+                    + (visibility == VISIBLE ? "VISIBLE" : "HIDDEN(" + visibility + ")"));
+        }
+
+        @Override
+        public void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            LogStore.log("VIEW", "attached to window");
+        }
+
+        @Override
+        public void onDetachedFromWindow() {
+            LogStore.log("VIEW", "detached from window");
+            super.onDetachedFromWindow();
         }
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        LogStore.log("LIFECYCLE", "onStart playing=" + PlaybackService.playing);
         checkPowerSave();
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        LogStore.log("LIFECYCLE", "onResume playing=" + PlaybackService.playing);
+    }
+
+    @Override
+    protected void onPause() {
+        LogStore.log("LIFECYCLE", "onPause playing=" + PlaybackService.playing);
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
+        LogStore.log("LIFECYCLE", "onStop playing=" + PlaybackService.playing
+                + " viewShowing=" + sViewShowing);
         super.onStop();
 
         if (powerSaveDialog != null) {
@@ -193,6 +321,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        LogStore.log("LIFECYCLE", "onDestroy finishing=" + isFinishing()
+                + " playing=" + PlaybackService.playing);
+
         // Detach the session from this view without closing it. The service and
         // static reference keep it (and any playback) alive.
         if (view != null && view.getSession() == session) {
@@ -291,7 +422,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onActivated(GeckoSession session, MediaSession mediaSession) {
-            Log.i(TAG, "Media session activated");
+            LogStore.log("MEDIA", "session activated");
             PlaybackService.geckoSession = mediaSession;
             setKeepActive(session, true);
             PlaybackService.poke(context);
@@ -299,7 +430,8 @@ public class MainActivity extends Activity {
 
         @Override
         public void onDeactivated(GeckoSession session, MediaSession mediaSession) {
-            Log.i(TAG, "Media session deactivated");
+            LogStore.log("MEDIA", "session deactivated"
+                    + (PlaybackService.geckoSession == mediaSession ? " (was current)" : ""));
             deactivateIfHidden(session);
             if (PlaybackService.geckoSession == mediaSession) {
                 PlaybackService.geckoSession = null;
@@ -318,6 +450,10 @@ public class MainActivity extends Activity {
             PlaybackService.artist = metadata.artist == null ? "" : metadata.artist;
             PlaybackService.album = metadata.album == null ? "" : metadata.album;
             PlaybackService.artwork = null;
+
+            // A run of these in the background is the skip loop itself.
+            LogStore.log("MEDIA", "track: " + PlaybackService.title + " - "
+                    + PlaybackService.artist);
 
             if (metadata.artwork != null) {
                 metadata.artwork.getBitmap(512).accept(
@@ -338,13 +474,17 @@ public class MainActivity extends Activity {
                 MediaSession mediaSession,
                 long features) {
 
+            if (PlaybackService.features != features) {
+                LogStore.log("MEDIA", "features changed: " + PlaybackService.features
+                        + " -> " + features);
+            }
             PlaybackService.features = features;
             PlaybackService.poke(context);
         }
 
         @Override
         public void onPlay(GeckoSession session, MediaSession mediaSession) {
-            Log.i(TAG, "Playback started");
+            LogStore.log("MEDIA", "playback started");
             PlaybackService.playing = true;
             session.setPriorityHint(GeckoSession.PRIORITY_HIGH);
             setKeepActive(session, true);
@@ -353,7 +493,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPause(GeckoSession session, MediaSession mediaSession) {
-            Log.i(TAG, "Playback paused");
+            LogStore.log("MEDIA", "playback paused");
             PlaybackService.playing = false;
             session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT);
             setKeepActive(session, false);
@@ -362,6 +502,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onStop(GeckoSession session, MediaSession mediaSession) {
+            LogStore.log("MEDIA", "playback stopped");
             PlaybackService.playing = false;
             session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT);
             deactivateIfHidden(session);
@@ -373,6 +514,18 @@ public class MainActivity extends Activity {
                 GeckoSession session,
                 MediaSession mediaSession,
                 MediaSession.PositionState state) {
+
+            // Fires many times a second; enough to see whether the clock advances, without
+            // drowning the file.
+            long now = System.currentTimeMillis();
+            boolean jumpedBack = state.position < PlaybackService.position - 1;
+            if (now - sLastPositionLog > 5000 || jumpedBack) {
+                sLastPositionLog = now;
+                LogStore.log("MEDIA", String.format(Locale.US,
+                        "position %.1f/%.1f rate %.2f playing=%b",
+                        state.position, state.duration, state.playbackRate,
+                        PlaybackService.playing));
+            }
 
             PlaybackService.position = state.position;
             PlaybackService.duration = state.duration;
